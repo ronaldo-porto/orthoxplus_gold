@@ -307,11 +307,92 @@ def test_class_map_reads_the_validator_class_list():
     assert lay["ok"] and lay["source"] == "classes" and lay["price_decimals"] == 3 and lay["min_order"] == 0.25
     lay = core.class_layout(cfg(128, classes=_classes((64, 32, 32))), 128)
     assert lay["ok"] and lay["c0"] == frozenset(range(64))
-    # a class list that disagrees with the layout fails closed
+    # Round 70: the class list IS the map (no fixed layout to match); a list that cannot be a layout fails closed
     lay = core.class_layout(cfg(256, classes=_classes((64, 96, 96))), 256)
-    assert not lay["ok"] and lay["reason"].startswith("classes_mismatch")
+    assert lay["ok"] and lay["c0"] == frozenset(range(64)) and lay["c1"] == frozenset(range(64, 160))
+    assert lay["c2"] == frozenset(range(160, 256)) and lay["untraded"] == []
+    bad = _classes((128, 64, 64))
+    bad[1]["books"] = list(range(120, 184))                                # overlaps class 0
+    lay = core.class_layout(cfg(256, classes=bad), 256)
+    assert not lay["ok"] and lay["reason"] == "classes_overlap" and not lay["c1_ok"] and not lay["c2_ok"]
+    lay = core.class_layout(cfg(128, classes=_classes((128, 64, 64))), 128)      # books past book_count
+    assert not lay["ok"] and lay["reason"] == "classes_books_outside_0_127"
+    dup = _classes((128, 64, 64))
+    dup[2]["name"] = "simulation_1"
+    lay = core.class_layout(cfg(256, classes=dup), 256)
+    assert not lay["ok"] and lay["reason"] == "classes_duplicate_class_1"
+    noc0 = _classes((128, 64, 64))
+    noc0[0]["name"] = "simulation_7"
+    lay = core.class_layout(cfg(256, classes=noc0), 256)
+    assert not lay["ok"] and lay["reason"] == "classes_no_class_0"
     lay = core.class_layout(cfg(256, classes="garbage"), 256)
     assert lay["ok"] and lay["source"] == "layout_only_unreadable"
+    first_bad = _classes((128, 64, 64))
+    first_bad[0]["books"] = None                                          # first entry unreadable: as before
+    lay = core.class_layout(cfg(256, classes=first_bad), 256)
+    assert lay["ok"] and lay["source"] == "layout_only_unreadable" and lay["c0"] == frozenset(range(128))
+    for n in (None, 0, -1):
+        lay = core.class_layout(cfg(256, classes=_classes((128, 64, 64))), n)
+        assert not lay["ok"] and lay["reason"].startswith("layout_unknown"), n
+
+
+# ---- Round 70: the 0.6.8 default layout, four classes of 64 books (mainnet run 20261126_2320) ----------------------------
+
+C4 = dict(pd=(2, 2, 4, 4), vd=(4, 4, 4, 4), mins=(0.25, 2.5364, 0.2396, 0.75))
+
+
+def test_r70_four_class_layout_maps_simulation_0_1_2_and_leaves_class_3_untraded():
+    lay = core.class_layout(cfg(256, classes=_classes((64, 64, 64, 64), **C4)), 256)
+    assert lay["ok"] and lay["source"] == "classes" and lay["reason"] == ""
+    assert lay["c0"] == frozenset(range(0, 64)) and lay["c1"] == frozenset(range(64, 128))
+    assert lay["c2"] == frozenset(range(128, 192)) and lay["untraded"] == [["simulation_3", 192, 255, 64]]
+    assert (lay["price_decimals"], lay["volume_decimals"], lay["min_order"]) == (2, 4, 0.25)
+    assert lay["c1_ok"] and lay["c1_grid"] == {"price_decimals": 2, "volume_decimals": 4, "min_order": 2.5364}
+    assert lay["c2_ok"] and lay["c2_grid"] == {"price_decimals": 4, "volume_decimals": 4, "min_order": 0.2396}
+    # the old 3-class list keeps the old map exactly
+    old = core.class_layout(cfg(256, classes=_classes((128, 64, 64))), 256)
+    assert old["c0"] == frozenset(range(128)) and old["c1"] == frozenset(range(128, 192))
+    assert old["c2"] == frozenset(range(192, 256)) and old["untraded"] == [] and old["c1_ok"] and old["c2_ok"]
+    # the map follows the names, not the order: a list that puts simulation_1 first still maps it to class 1
+    cl = _classes((64, 64, 64, 64), **C4)
+    lay2 = core.class_layout(cfg(256, classes=[cl[1], cl[0], cl[3], cl[2]]), 256)
+    assert lay2["c0"] == lay["c0"] and lay2["c1"] == lay["c1"] and lay2["c2"] == lay["c2"]
+    assert lay2["untraded"] == lay["untraded"] and lay2["min_order"] == 0.25
+    # unnamed entries map by position
+    for e in cl:
+        e.pop("name")
+    lay3 = core.class_layout(cfg(256, classes=cl), 256)
+    assert lay3["c0"] == lay["c0"] and lay3["c2"] == lay["c2"] and lay3["untraded"] == [["class_3", 192, 255, 64]]
+    # the cache key tells the 3-class and 4-class lists apart, and sees a class-3 change
+    k4 = core.layout_key(cfg(256, classes=_classes((64, 64, 64, 64), **C4)), 256)
+    k3 = core.layout_key(cfg(256, classes=_classes((128, 64, 64))), 256)
+    k4b = core.layout_key(cfg(256, classes=_classes((64, 64, 64, 64), pd=C4["pd"], vd=C4["vd"],
+                                                     mins=(0.25, 2.5364, 0.2396, 1.0))), 256)
+    assert len({k4, k3, k4b}) == 3
+    hash(k4)
+
+
+def test_r70_step_on_four_classes_trades_only_the_mapped_books_and_never_class_3():
+    classes = _classes((64, 64, 64, 64), **C4)
+    config, books, accounts = _state(256, classes=classes)
+    core_ = core.TakerCore(UID, P())                                       # class 0 alone (the code default)
+    actions, _ = core_.step(10 ** 9, "hk", config, books, accounts, [])
+    took = sorted(a[1] for a in actions if a[0] == core.ACT_TAKE)
+    assert took == list(range(64)) and core_.c.get("layout_off") is None
+    assert len(set(a[1] for a in actions)) == len(actions)
+    # every leg on (class 0 taker, class 1 maker, class 2 stepping taker): nothing ever lands on books 192-255
+    p = P(v7_classes="0", v7_maker_classes="1", v7_rel_classes="2")
+    core_ = core.TakerCore(UID, p)
+    for i in range(40):
+        actions, _ = core_.step((i + 1) * 10 ** 9, "hk", config, books, accounts, [])
+        assert all(a[1] < 192 for a in actions), [a for a in actions if a[1] >= 192]
+        assert all(a[1] < 64 for a in actions if a[0] == core.ACT_TAKE and a[1] < 128)
+    # resting orders on a class-3 book are still cancelled at start-up (every class), and that book is never traded
+    config, books, accounts = _state(256, classes=classes, orders={200: [9]})
+    core_ = core.TakerCore(UID, P())
+    actions, _ = core_.step(10 ** 9, "hk", config, books, accounts, [])
+    on200 = [a for a in actions if a[1] == 200]
+    assert len(on200) == 1 and on200[0][0] == core.ACT_CANCEL
 
 
 # ---- one state ---------------------------------------------------------------------------------------------------------
@@ -757,9 +838,14 @@ def test_v71_class_layout_reads_the_class1_grid_and_fails_closed_alone():
     # no class list: class 0 trades on the layout, class 1 stays off
     lay = core.class_layout(cfg(256), 256)
     assert lay["ok"] and not lay["c1_ok"] and lay["c1_reason"] == "c1_class_list_absent"
-    # a class-1 entry that disagrees with the layout: class 1 off, class 0 on
+    # Round 70: the class-1 entry's own books are class 1 (no fixed layout to match)
     lay = core.class_layout(cfg(256, classes=_classes((128, 32, 96))), 256)
-    assert lay["ok"] and not lay["c1_ok"] and lay["c1_reason"].startswith("c1_classes_mismatch")
+    assert lay["ok"] and lay["c1_ok"] and lay["c1"] == frozenset(range(128, 160))
+    # a class-1 entry whose books do not read: class 1 off, class 0 on
+    cl = _classes((128, 64, 64))
+    cl[1]["books"] = "x"
+    lay = core.class_layout(cfg(256, classes=cl), 256)
+    assert lay["ok"] and not lay["c1_ok"] and lay["c1_reason"] == "c1_class_list_absent" and lay["c2_ok"]
     # the cache key sees a class-1 grid change
     a = core.layout_key(C1CFG(), 256)
     b = core.layout_key(cfg(256, classes=_classes((128, 64, 64), mins=(0.25, 3.0, 0.2396))), 256)
@@ -869,6 +955,23 @@ def test_v71_agent_summary_and_layout_carry_class1(tmp_path):
     assert summ["errors"] == 0 and summ["c1_books"] == 64 and summ["c0_books"] == 128
     assert summ["counts"].get("c1_send_buy") == 128                       # 64 books x 2 states (no fills in the stub)
     assert "c1_ledger_p50" in summ["pace"]
+
+
+def test_r70_agent_logs_the_four_class_map_and_trades_class0_on_0_63(tmp_path):
+    mod = _load_agent_class(stubbed=not _real_taos())
+    agent = _agent(mod, tmp_path, v7_classes="0,1")
+    config, books, accounts = _state(256, classes=_classes((64, 64, 64, 64), **C4))
+    agent.handle(_st(config, books, accounts))
+    agent.handle(_st(config, books, accounts, ts=2 * 10 ** 9))
+    assert agent._writer.flush()
+    lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
+    lay = [x for x in lines if x["kind"] == "layout"][0]
+    assert lay["ok"] is True and lay["reason"] == "" and lay["source"] == "classes"
+    assert lay["c0"] == [0, 63] and lay["c1"] == [64, 127] and lay["c2"] == [128, 191]
+    assert lay["untraded"] == [["simulation_3", 192, 255, 64]] and lay["c1_grid"]["min_order"] == 2.5364
+    summ = [x for x in lines if x["kind"] == "summary"][0]
+    assert summ["errors"] == 0 and summ["c0_books"] == 64 and summ["c1_books"] == 64
+    assert summ["counts"].get("layout_off") is None and summ["counts"].get("c1_send_buy") == 128
 
 
 def test_v71_handler_timing_with_class1_on():
@@ -1159,7 +1262,7 @@ def test_v72_agent_builds_post_only_gtt_quotes_and_logs_the_maker_leg(tmp_path):
     agent.handle(_st(config, books, accounts, ts=2 * 10 ** 9))
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["params"]["maker_classes"] == [1]
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["params"]["maker_classes"] == [1]
     assert lines[0]["params"]["mk_target"] is False                       # the code default: the v7.2 flat band
     assert lines[0]["params"]["k"] == 0.005
     lay = [x for x in lines if x["kind"] == "layout"][0]
@@ -1203,7 +1306,7 @@ def _q150(core_, ts, collect=False, **kw):
 def test_v73_params_target_and_bounds():
     import pytest
     p = P()
-    assert core.V7_VERSION == "v7.9.2"
+    assert core.V7_VERSION == "v7.9.2.1"
     assert p["mk_target"] is False and p["mk_k"] == 0.005 and p["mk_l"] == 0.45 and p["mk_ref_s"] == 10800.0
     assert P(v7_mk_target=1.0)["mk_target"] is True and P(v7_mk_target=0.0)["mk_target"] is False
     assert core.MK_REF_S_DEFAULT == core.DEPTH_S                           # the scoring lookback
@@ -1403,7 +1506,7 @@ def test_v73_agent_logs_the_target_picture(tmp_path):
                                          for kw in quotes)
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == core.CORE_VERSION
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == core.CORE_VERSION
     assert lines[0]["params"]["mk_target"] is True and lines[0]["params"]["mk_k"] == 0.005
     assert lines[0]["params"]["mk_l"] == 0.45 and lines[0]["params"]["mk_ref_s"] == 10800.0
     summ = [x for x in lines if x["kind"] == "summary"][0]
@@ -1419,7 +1522,7 @@ def test_v73_agent_logs_the_target_picture(tmp_path):
 
 
 def test_v73_core51_split_by_the_guard_is_logging_only():
-    assert core.CORE_VERSION == "taker_v7_core_13" and core.V7_VERSION == "v7.9.2"
+    assert core.CORE_VERSION == "taker_v7_core_13_1" and core.V7_VERSION == "v7.9.2.1"
     keys = {"in_band", "out_bid", "out_ask", "blocked_bid", "blocked_ask", "free", "blocked"}
     # seed flat: everything in band and free
     core_ = core.TakerCore(UID, P(**MKT))
@@ -1529,7 +1632,7 @@ def _c2(actions):
 def test_v74_params_switches_bounds_and_conflicts():
     import pytest
     p = P()
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     # the code defaults are v7.3: every v7.4 leg off
     assert p["rel_classes"] == () and p["c0_contra"] is False and p["mk_target"] is False and p["mk_dyn"] is False
     assert p["rel_hl_s"] == 4 * 529.2 == 2116.8 and p["rel_rate_h"] == 0.0209 and p["rel_l"] == 0.45
@@ -1910,7 +2013,7 @@ def test_v74_agent_sends_ioc_takes_on_class2_and_logs_the_new_pictures(tmp_path)
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
     hp = lines[0]["params"]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert hp["rel_classes"] == [2] and hp["c0_contra"] is True and hp["mk_target"] is True and hp["mk_dyn"] is True
     assert hp["rel_hl_s"] == 2116.8 and hp["c0_ref_s"] == 10800.0 and hp["mk_dyn_hl_s"] == 1058.4
     lay = [x for x in lines if x["kind"] == "layout"][0]
@@ -2144,7 +2247,7 @@ def _band_ref(xs, hl, mult=2.0, lim=0.45, dt=60.0):
 
 def test_v75_params_forms_bounds_and_defaults():
     import pytest
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     p = P()
     assert p["rel_form"] == "step" and p["mk_band"] is False                      # the code defaults are v7.4
     assert p["rel_band_mult"] == 2.0 == p["mk_band_mult"] and p["rel_mom"] == 0.0037 and core.BAND_FLOOR_BP == 1.0
@@ -2338,7 +2441,7 @@ def test_v75_agent_logs_the_forms(tmp_path):
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
     hp = lines[0]["params"]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert hp["rel_form"] == "band" and hp["mk_band"] is True and hp["mk_l"] == 0.70 and hp["mk_guard_bp"] == 0.0
     summ = [x for x in lines if x["kind"] == "summary"][0]
     assert summ["errors"] == 0 and summ["rel"]["form"] == "band" and summ["rel"]["warm"] == 64
@@ -2530,7 +2633,7 @@ def _fill(i, b, q, px, side=0):
 
 def test_v76_params_switches_and_bounds():
     import pytest
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     p = P()
     assert p["c0_maker"] is False and p["mk_depth"] is False                # the code defaults are v7.5
     assert p["c0_mk_notional"] == 1000.0 and p["c0_mk_band_w"] == 0.10 and p["mkd_start_bp"] == 2.0
@@ -2669,7 +2772,7 @@ def test_v76_agent_logs_the_makers(tmp_path):
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
     hp = lines[0]["params"]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert hp["c0_maker"] is True and hp["mk_depth"] is True and hp["c0_mk_notional"] == 1000.0
     summ = [x for x in lines if x["kind"] == "summary"][0]
     assert summ["errors"] == 0 and summ["maker"]["c0_books"] == 64 and summ["maker"]["depth_books"] == 32
@@ -2853,7 +2956,7 @@ TRIAL = dict(v7_k=0.005, v7_c0_maker=1.0, v7_c0_mk_trial=1.0)
 
 def test_v77_params_trial_switch_and_versions():
     import pytest
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     assert P()["c0_mk_trial"] is False                                       # the code default is v7.6
     assert P(v7_c0_mk_trial=1.0)["c0_mk_trial"] is True and P(v7_c0_mk_trial="1")["c0_mk_trial"] is True
     assert P(v7_c0_mk_trial=0.0)["c0_mk_trial"] is False and "v7_c0_mk_trial" in core.PARAM_KEYS
@@ -2980,7 +3083,7 @@ def test_v77_behind_price_at_or_below_zero_is_never_quoted():
 def test_v77_launcher_defaults_trial_on_depth_off_and_refuses_bad_values():
     text = (ROOT / "run_taker_v7.sh").read_text()
     for key in ('V7_C0_MK_TRIAL="${V7_C0_MK_TRIAL:-0}"', 'V7_MK_DEPTH="${V7_MK_DEPTH:-0}"',
-                "v7_c0_mk_trial=${V7_C0_MK_TRIAL} ", 'echo "[TakerV7] version=v7.9.2 '):
+                "v7_c0_mk_trial=${V7_C0_MK_TRIAL} ", 'echo "[TakerV7] version=v7.9.2.1 '):
         assert key in text, key
     assert re.search(r'case "\$V7_C0_MK_TRIAL" in\n  0\|1\) ;;\n  \*\) echo "ERROR: V7_C0_MK_TRIAL must be 0 or 1', text)
     p = core.parse_params(_parse_kwargs_like(_launcher_params()))
@@ -2996,7 +3099,7 @@ def test_v77_agent_logs_the_trial(tmp_path):
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
     hp = lines[0]["params"]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert hp["c0_mk_trial"] is True and hp["mk_depth"] is False and hp["c0_maker"] is True
     summ = [x for x in lines if x["kind"] == "summary"][0]
     assert summ["errors"] == 0 and summ["maker"]["c0_books"] == 64 and summ["maker"]["depth_books"] == 0
@@ -3037,9 +3140,9 @@ def test_v78_launch_defaults_are_s1_and_quote_no_class0_book():
     # on any class-0 book while the v7.7 defaults do (so the test bites).
     text = (ROOT / "run_taker_v7.sh").read_text()
     for key in ('V7_C0_MAKER="${V7_C0_MAKER:-0}"', 'V7_C0_MK_TRIAL="${V7_C0_MK_TRIAL:-0}"',
-                'V7_MK_DEPTH="${V7_MK_DEPTH:-0}"', 'echo "[TakerV7] version=v7.9.2 '):
+                'V7_MK_DEPTH="${V7_MK_DEPTH:-0}"', 'echo "[TakerV7] version=v7.9.2.1 '):
         assert key in text, key
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     s78 = _launcher_params()
     assert " v7_c0_maker=0 " in s78 and " v7_c0_mk_trial=0 " in s78
     s77 = s78.replace(" v7_c0_maker=0 ", " v7_c0_maker=1 ").replace(" v7_c0_mk_trial=0 ", " v7_c0_mk_trial=1 ")
@@ -3071,7 +3174,7 @@ def _c1_quotes(actions):
 
 def test_v79_params_switch_versions_and_launcher_default():
     import pytest
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     assert P()["touch_id"] is False and "v7_touch_id" in core.PARAM_KEYS          # the code default is v7.8
     assert P(v7_touch_id=1.0)["touch_id"] is True and P(v7_touch_id="1")["touch_id"] is True
     assert P(v7_touch_id=0.0)["touch_id"] is False
@@ -3080,8 +3183,8 @@ def test_v79_params_switch_versions_and_launcher_default():
             core.parse_params({"v7_touch_id": bad})
     text = (ROOT / "run_taker_v7.sh").read_text()
     for key in ('V7_TOUCH_ID="${V7_TOUCH_ID:-0}"', "\nv7_touch_id=${V7_TOUCH_ID} v7_size_id=${V7_SIZE_ID} v7_size_pair=${V7_SIZE_PAIR} v7_c0_tgt_off_clips=${V7_C0_TGT_OFF} \\\n",
-                'echo "[TakerV7] version=v7.9.2 ',
-                'echo "[preflight] v7.9.2 PASS"'):
+                'echo "[TakerV7] version=v7.9.2.1 ',
+                'echo "[preflight] v7.9.2.1 PASS"'):
         assert key in text, key
     assert re.search(r'case "\$V7_TOUCH_ID" in\n  0\|1\) ;;\n  \*\) echo "ERROR: V7_TOUCH_ID must be 0 or 1', text)
     assert core.parse_params(_parse_kwargs_like(_launcher_params()))["touch_id"] is False      # v7.9.2: E1T off
@@ -3201,7 +3304,7 @@ def test_v79_agent_logs_the_touch_identity(tmp_path):
     agent.handle(_st(*_rel_state(mids={200: 8.91}), ts=10 ** 9 + S60))
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert lines[0]["params"]["touch_id"] is True and lines[0]["uid"] == UID
     summ = [x for x in lines if x["kind"] == "summary"][0]
     assert summ["errors"] == 0
@@ -3244,7 +3347,7 @@ def _flat_step(core_, inv_c1=0.0, mutate=None, bid=8.99, ask=9.01, f=9.0, seed_t
 
 def test_v791_versions_switch_and_launcher_defaults():
     import pytest
-    assert core.V7_VERSION == "v7.9.2" and core.CORE_VERSION == "taker_v7_core_13"
+    assert core.V7_VERSION == "v7.9.2.1" and core.CORE_VERSION == "taker_v7_core_13_1"
     assert P()["size_id"] is False and "v7_size_id" in core.PARAM_KEYS and P()["touch_id"] is False   # code default off
     assert P(v7_size_id=1.0)["size_id"] is True and P(v7_size_id="1")["size_id"] is True
     assert P(v7_size_id=0.0)["size_id"] is False
@@ -3253,7 +3356,7 @@ def test_v791_versions_switch_and_launcher_defaults():
             core.parse_params({"v7_size_id": bad})
     text = (ROOT / "run_taker_v7.sh").read_text()
     for key in ('V7_SIZE_ID="${V7_SIZE_ID:-1}"', 'V7_TOUCH_ID="${V7_TOUCH_ID:-0}"', " v7_size_id=${V7_SIZE_ID} ",
-                'echo "[preflight] v7.9.2 PASS"'):
+                'echo "[preflight] v7.9.2.1 PASS"'):
         assert key in text, key
     assert re.search(r'case "\$V7_SIZE_ID" in\n  0\|1\) ;;\n  \*\) echo "ERROR: V7_SIZE_ID must be 0 or 1', text)
     assert re.search(r'if \[\[ "\$V7_SIZE_ID" == "1" && "\$V7_TOUCH_ID" == "1" \]\]; then\n  echo "ERROR:[^\n]*\n  exit 2\nfi',
@@ -3409,7 +3512,7 @@ def test_v791_agent_logs_the_size_identity(tmp_path):
     agent.handle(_st(*_rel_state(mids={200: 8.91}), ts=10 ** 9 + S60))
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert lines[0]["params"]["size_id"] is True and lines[0]["params"]["touch_id"] is False
     summ = [x for x in lines if x["kind"] == "summary"][0]
     assert summ["errors"] == 0
@@ -3467,7 +3570,7 @@ def test_v792_profile_launcher_defaults_and_refusals():
                 'V7_SIZE_ID="${V7_SIZE_ID:-1}"', 'V7_TOUCH_ID="${V7_TOUCH_ID:-0}"',
                 " v7_size_pair=${V7_SIZE_PAIR} v7_c0_tgt_off_clips=${V7_C0_TGT_OFF} ", "v7_k=${V7_C0_K} ",
                 "v7_rel_l=${V7_REL_L} ", "band) REL_HL=${V7_REL_HL_BAND};",
-                'echo "[TakerV7] version=v7.9.2 ', 'echo "[preflight] v7.9.2 PASS"'):
+                'echo "[TakerV7] version=v7.9.2.1 ', 'echo "[preflight] v7.9.2.1 PASS"'):
         assert key in text, key
     for var in ("V7_SIZE_PAIR", "V7_C0_K", "V7_C0_TGT_OFF", "V7_REL_HL_BAND", "V7_REL_L"):
         assert f'ERROR: {var} must be' in text and f'"${var}"' in text, var
@@ -3572,6 +3675,6 @@ def test_v792_agent_header_carries_the_profile(tmp_path):
     assert agent._writer.flush()
     lines = [json.loads(x) for x in Path(agent.log_path).read_text().splitlines() if x.strip()]
     hp = lines[0]["params"]
-    assert lines[0]["version"] == "v7.9.2" and lines[0]["core"] == "taker_v7_core_13"
+    assert lines[0]["version"] == "v7.9.2.1" and lines[0]["core"] == "taker_v7_core_13_1"
     assert tuple(hp["size_pair"]) == pr["size_pair"] and hp["c0_tgt_off"] == pr["off"] and hp["k"] == pr["k"]
     assert hp["rel_hl_s"] == pr["hl"] and hp["rel_l"] == pr["rl"] and hp["size_id"] is True

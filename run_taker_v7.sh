@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# v7.9.2 TakerV7 launcher (agents/strategy/TakerV7.py + taker_v7_core.py): class 0 = the taker core (slope per profile, see below) with
+# v7.9.2.1 TakerV7 launcher (Round 70: v7.9.2 + the validator class list as the class map, the 0.6.8 four-class layout) (agents/strategy/TakerV7.py + taker_v7_core.py): class 0 = the taker core (slope per profile, see below) with
 # a second, contrarian term inside its target on the EVEN class-0 books and a flat two-sided maker on the ODD ones,
 # whose quote offset is the Round 31 TRIAL (four groups of 16 books: the v7.6 rule / at the others' touch / one / two
 # ticks behind it); class 1 = the maker leg (post-only quotes at the touch, band centred on a band target on the book's
@@ -259,16 +259,16 @@ v7_pace=1 v7_cap=0 v7_cap_mult=10 v7_fee_margin=0.001 \
 v7_log_every=60 v7_gc_every=30 v7_log_dir=${LOG_DIR} v7_history_anchor=${HISTORY_ANCHOR}"
 
 _sha16() { sha256sum "$1" | cut -c1-16; }
-echo "[TakerV7] version=v7.9.2 TakerV7.py=$(_sha16 "$AGENT_PATH/TakerV7.py") taker_v7_core.py=$(_sha16 "$AGENT_PATH/taker_v7_core.py") test_taker_v7.py=$(_sha16 "$SCRIPT_DIR/tests/test_taker_v7.py")"
+echo "[TakerV7] version=v7.9.2.1 TakerV7.py=$(_sha16 "$AGENT_PATH/TakerV7.py") taker_v7_core.py=$(_sha16 "$AGENT_PATH/taker_v7_core.py") test_taker_v7.py=$(_sha16 "$SCRIPT_DIR/tests/test_taker_v7.py")"
 
 # ---- preflight: the v7 tests must pass -------------------------------------------------------------------------------
-echo "[preflight] v7.9.2: ${PYTHON} tests/run_tests.py tests/test_taker_v7.py"
+echo "[preflight] v7.9.2.1: ${PYTHON} tests/run_tests.py tests/test_taker_v7.py"
 if ! V7_LAUNCH_PARAMS="$PARAMS" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$AGENT_PATH:$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON" "$SCRIPT_DIR/tests/run_tests.py" tests/test_taker_v7.py; then
-  echo "ERROR: v7.9.2 preflight FAILED: tests/test_taker_v7.py did not pass; nothing was launched." >&2
+  echo "ERROR: v7.9.2.1 preflight FAILED: tests/test_taker_v7.py did not pass; nothing was launched." >&2
   exit 1
 fi
-echo "[preflight] v7.9.2 PASS"
+echo "[preflight] v7.9.2.1 PASS"
 if [[ "${V7_PREFLIGHT_ONLY:-0}" == "1" ]]; then
   exit 0
 fi

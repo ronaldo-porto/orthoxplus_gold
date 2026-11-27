@@ -35,10 +35,13 @@ stream FinanceSimulationAgent.update dispatches to onTrade (taos/im/agents/__ini
 Class map (STRUCTURAL, src067 simulate/trading/run/config/multiasset_simulation_0.xml and
 multiasset_simulation_0_64_32_32.xml): 256 books -> c0 0-127, c1 128-191, c2 192-255; 128 books -> c0 0-63, c1 64-95,
 c2 96-127; any other count -> no orders.  When the state's config carries the validator's class list (the miner-side
-``classes`` field, models.py:244-249, read as v6.40's class_table does, research_v6_40_classes.py:170-223), its first
-class's books must equal the layout's class 0, else no orders (fail closed).  Class 0's grid (price / volume decimals,
-minimum order) comes from that first class (entry, else its config), else the top-level config (v6.40: the home class
-is the top-level configuration's).
+``classes`` field, models.py:244-249, read as v6.40's class_table does, research_v6_40_classes.py:170-223), that list
+IS the map (Round 70, USER 11-27 "research layout fix"; STRUCTURAL: the 0.6.8 default layout is four classes of 64 books,
+simulation_0..3 on 0-63 / 64-127 / 128-191 / 192-255, src1127 34d930c multiasset_simulation_0.xml, and mainnet run
+20261126_2320 runs it): c0 / c1 / c2 = the books of simulation_0 / _1 / _2 (by name, else position), every other
+class is never traded; a list that cannot be a layout (overlap, books outside the count, a duplicate or no class 0)
+means no orders (fail closed).  Class 0's grid (price / volume decimals, minimum order) comes from simulation_0's entry
+(entry, else its config), else the top-level config (v6.40: the home class is the top-level configuration's).
 
 Start-up cleanup (MODEL, the brief's rule): a book whose account shows resting orders gets ONE cancel instruction for
 all of them in that state and no take; every class (testnet UID 68 inherits v6.47's resting orders).  Positions of
@@ -285,8 +288,8 @@ import math
 from collections import deque
 from typing import Any
 
-V7_VERSION = "v7.9.2"
-CORE_VERSION = "taker_v7_core_13"  # v7.7 = core_8 + class-0 trial; v7.8 = core_9; v7.9 = core_10 (+ E1T); core_11 = held v7.10; v7.9.1 = core_12 (+ K1Z); v7.9.2 / v7.9.3 = core_13 (+ v7_size_pair, v7_c0_tgt_off_clips)
+V7_VERSION = "v7.9.2.1"
+CORE_VERSION = "taker_v7_core_13_1"  # Round 70: core_13 + the validator class list as the class map (4-class layout); v7.7 = core_8 + class-0 trial; v7.8 = core_9; v7.9 = core_10 (+ E1T); core_11 = held v7.10; v7.9.1 = core_12 (+ K1Z); v7.9.2 / v7.9.3 = core_13 (+ v7_size_pair, v7_c0_tgt_off_clips)
 
 # ---- COPIED constants (Round 21 P REPORT.md section 2; R6 arm_p.py) ----------------------------------------------
 K_DEFAULT = 0.0035        # target slope per bp of (f - mid) / mid
@@ -667,20 +670,70 @@ def _first_class(config: Any) -> tuple[str, Any]:
     return "ok", first
 
 
-def _class_entry(config: Any, i: int) -> tuple[str, Any]:
-    """('ok', entry i) of the validator class list, ('absent', None) without it / without entry i, ('unreadable', None)."""
+def _class_list(config: Any) -> tuple[str, Any]:
+    """('ok', list) of the validator class list, ('absent', None) without one, ('unreadable', None)."""
     classes = _get(config, "classes")
     if not classes:
         return "absent", None
     if isinstance(classes, (str, bytes, dict)):
         return "unreadable", None
     try:
-        lst = list(classes)
+        return "ok", list(classes)
     except Exception:
         return "unreadable", None
+
+
+def _class_entry(config: Any, i: int) -> tuple[str, Any]:
+    """('ok', entry i) of the validator class list, ('absent', None) without it / without entry i, ('unreadable', None)."""
+    st, lst = _class_list(config)
+    if st != "ok":
+        return st, None
     if len(lst) <= i:
         return "absent", None
     return "ok", lst[i]
+
+
+def _class_index(entry: Any, pos: int) -> int:
+    """Round 70: the market index of a class-list entry = k of its name 'simulation_k' (STRUCTURAL: an AssetClass is
+    named after its Background, src1127 34d930c taos/im/protocol/config.py:665-681 and
+    simulate/trading/run/config/multiasset_simulation_0.xml), else its position in the list."""
+    name = _get(entry, "name")
+    if isinstance(name, str) and name.startswith("simulation_") and name[11:].isdigit():
+        return int(name[11:])
+    return pos
+
+
+def _class_map(config: Any, n: int) -> tuple:
+    """Round 70: ('ok', {market index: (entry, frozenset of its book ids)}) from a readable class list;
+    ('absent' | 'unreadable', None) without a usable one (the fixed LAYOUTS then apply, as before 0.6.8); ('bad', reason)
+    for a list that reads but cannot be a layout of n books (the agent then fails closed).  An entry whose books do not
+    read is left out (that class alone stays off), except the first: then the list counts as unreadable, as before."""
+    st, lst = _class_list(config)
+    if st != "ok":
+        return st, None
+    out: dict = {}
+    seen: set = set()
+    for pos, e in enumerate(lst):
+        try:
+            ids = frozenset(int(b) for b in _get(e, "books"))
+        except Exception:
+            ids = None
+        if ids is None:
+            if pos == 0:
+                return "unreadable", None
+            continue
+        k = _class_index(e, pos)
+        if k in out:
+            return "bad", f"classes_duplicate_class_{k}"
+        if not ids or min(ids) < 0 or max(ids) >= n:
+            return "bad", f"classes_books_outside_0_{n - 1}"
+        if ids & seen:
+            return "bad", "classes_overlap"
+        seen |= ids
+        out[k] = (e, ids)
+    if 0 not in out:
+        return "bad", "classes_no_class_0"
+    return "ok", out
 
 
 def _entry_grid(entry: Any) -> tuple:
@@ -705,40 +758,39 @@ def _entry_key(entry: Any) -> Any:
 
 
 def class_layout(config: Any, book_count: Any) -> dict:
-    """{ok, reason, book_count, c0 (frozenset), c1, c2, price_decimals, volume_decimals, min_order, source}.  Never
-    raises.  ok False -> the agent sends no orders (fail closed) and logs the reason once per change."""
+    """{ok, reason, book_count, c0 (frozenset), c1, c2, price_decimals, volume_decimals, min_order, source, untraded}.
+    Never raises.  ok False -> the agent sends no orders (fail closed) and logs the reason once per change.
+    Round 70 (STRUCTURAL: the 0.6.8 default layout is four classes of 64 books, simulation_0..3 on books 0-63 / 64-127 /
+    128-191 / 192-255, src1127 34d930c simulate/trading/run/config/multiasset_simulation_0.xml; mainnet run
+    20261126_2320 runs it, and the fixed 128/64/64 map failed closed on it): a readable validator class list IS the
+    map.  c0 / c1 / c2 = the books of simulation_0 / _1 / _2 (by name, else position); every other class (simulation_3
+    ...) is never traded and is listed in 'untraded'.  Without a usable class list the fixed LAYOUTS stay, as before."""
     n = _int(book_count)
     out = {"ok": False, "reason": "", "book_count": n, "c0": frozenset(), "c1": frozenset(), "c2": frozenset(),
            "price_decimals": None, "volume_decimals": None, "min_order": None, "source": "",
            "c1_ok": False, "c1_reason": "layout_off", "c1_grid": None,
-           "c2_ok": False, "c2_reason": "layout_off", "c2_grid": None}
-    if n not in LAYOUTS:
+           "c2_ok": False, "c2_reason": "layout_off", "c2_grid": None, "untraded": []}
+    if n is None or n <= 0:
         out["reason"] = f"layout_unknown_book_count_{n}"
         return out
-    (a0, b0), (a1, b1), (a2, b2) = LAYOUTS[n]
-    out["c0"], out["c1"], out["c2"] = frozenset(range(a0, b0)), frozenset(range(a1, b1)), frozenset(range(a2, b2))
-    status, first = _first_class(config)
+    status, cmap = _class_map(config, n)
+    if status == "bad":
+        out["reason"] = cmap
+        return out
     pd = vd = mo = None
     if status == "ok":
-        try:
-            books = _get(first, "books")
-            ids = frozenset(int(b) for b in books)
-        except Exception:
-            ids = None
-        if ids is None:
-            status = "unreadable"
-        elif ids != out["c0"]:
-            out["reason"] = f"classes_mismatch_first_class_{len(ids)}_books"
+        out["c0"] = cmap[0][1]
+        out["c1"] = cmap[1][1] if 1 in cmap else frozenset()
+        out["c2"] = cmap[2][1] if 2 in cmap else frozenset()
+        out["untraded"] = [[_get(e, "name") if isinstance(_get(e, "name"), str) else f"class_{k}", min(ids), max(ids),
+                            len(ids)] for k, (e, ids) in sorted(cmap.items()) if k > 2]
+        pd, vd, mo = _entry_grid(cmap[0][0])
+    else:
+        if n not in LAYOUTS:
+            out["reason"] = f"layout_unknown_book_count_{n}"
             return out
-        else:
-            cfg = _get(first, "config")
-            pd = _int(_get(first, "priceDecimals"))
-            if pd is None:
-                pd = _int(_get(cfg, "priceDecimals"))
-            vd = _int(_get(first, "volumeDecimals"))
-            if vd is None:
-                vd = _int(_get(cfg, "volumeDecimals"))
-            mo = _num(_get(cfg, "min_order_size"))
+        (a0, b0), (a1, b1), (a2, b2) = LAYOUTS[n]
+        out["c0"], out["c1"], out["c2"] = frozenset(range(a0, b0)), frozenset(range(a1, b1)), frozenset(range(a2, b2))
     out["source"] = "classes" if status == "ok" else f"layout_only_{status}"
     if pd is None:
         pd = _int(_get(config, "priceDecimals"))
@@ -753,24 +805,19 @@ def class_layout(config: Any, book_count: Any) -> dict:
     # v7.1 class 1 (STRUCTURAL, fail closed for class 1 ALONE): only when the validator class list confirms the class-1
     # books and gives their grid (src067 simulation_1.xml: min order 2.5364, not class 0's 0.25)
     for ci in (1, 2):                                       # v7.2: class 2 the same way (the maker leg's grid)
-        ok_i, reason_i, grid_i = _class_grid(config, ci, out[f"c{ci}"])
+        if status != "ok":
+            ok_i, reason_i, grid_i = False, f"c{ci}_class_list_{status}", None
+        elif ci not in cmap:                                # Round 70: the class list names no simulation_<ci>
+            ok_i, reason_i, grid_i = False, f"c{ci}_class_list_absent", None
+        else:
+            ok_i, reason_i, grid_i = _class_grid(cmap[ci][0], ci)
         out[f"c{ci}_ok"], out[f"c{ci}_reason"], out[f"c{ci}_grid"] = ok_i, reason_i, grid_i
     return out
 
 
-def _class_grid(config: Any, i: int, expect: frozenset) -> tuple:
-    """(ok, reason, grid) of class i from the validator class list: its books must equal the layout's class i."""
-    st, e = _class_entry(config, i)
-    if st != "ok":
-        return False, f"c{i}_class_list_{st}", None
-    try:
-        ids = frozenset(int(b) for b in _get(e, "books"))
-    except Exception:
-        ids = None
-    if ids is None:
-        return False, f"c{i}_class_list_unreadable", None
-    if ids != expect:
-        return False, f"c{i}_classes_mismatch_{len(ids)}_books", None
+def _class_grid(e: Any, i: int) -> tuple:
+    """(ok, reason, grid) of class i from its validator class-list entry (Round 70: the entry's own books are the
+    class's books, so there is no layout to match)."""
     pd, vd, mo = _entry_grid(e)
     if pd is None or vd is None or pd < 0 or vd < 0:
         return False, f"c{i}_grid_unreadable", None
@@ -792,8 +839,12 @@ def layout_key(config: Any, book_count: Any) -> tuple:
     fk1 = _entry_key(e1) if st1 == "ok" else st1
     st2, e2 = _class_entry(config, 2)
     fk2 = _entry_key(e2) if st2 == "ok" else st2
+    # Round 70: every entry's name and key (a fourth class, a reorder or a rename changes the map, so the key)
+    stl, lst = _class_list(config)
+    fka = tuple((_get(e, "name") if isinstance(_get(e, "name"), str) else None, _entry_key(e)) for e in lst) \
+        if stl == "ok" else stl
     return (_int(book_count), status, fk, _get(config, "priceDecimals"), _get(config, "volumeDecimals"),
-            _get(config, "min_order_size"), _get(config, "simulation_id"), fk1, fk2)
+            _get(config, "min_order_size"), _get(config, "simulation_id"), fk1, fk2, fka)
 
 
 # ======================================================================================================================
