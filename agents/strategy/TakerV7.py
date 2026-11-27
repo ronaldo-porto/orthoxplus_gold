@@ -196,7 +196,8 @@ class TakerV7(FinanceSimulationAgent):
                                   "rel_classes": list(self.v7["rel_classes"]),
                                   "c2_ok": lay.get("c2_ok"), "c2_reason": lay.get("c2_reason"),
                                   "c2": [min(lay["c2"]), max(lay["c2"])] if lay.get("c2") else None,
-                                  "c2_grid": lay.get("c2_grid")})
+                                  "c2_grid": lay.get("c2_grid"),
+                                  "untraded": lay.get("untraded")})   # Round 70: classes past 2, never traded
             self.core.layout_changes.clear()
         if pairs is not None:
             self._pairs = pairs
